@@ -410,7 +410,8 @@ def test_rosette_components_are_fitted_together(app_with_strain):
         v.save_parameters()
         saved = event["czm_parms"]
         assert set(saved) == EXPECTED_KEYS | {"channel", "sensor", "unit", "E", "nu", "C_s", "C_d", "tau_p",
-                                              "fit_components", "x_base", "model", "reference", "model_choice"}
+                                              "fit_components", "x_base", "model", "reference", "model_choice",
+                                              "sensors"}
         assert saved["model"] == "sub-Rayleigh" and saved["reference"] == "fit end"
         assert saved["sensor"] == "rosette_1" and saved["channel"] == "rosette_1_sigma_xy"
         assert saved["unit"] == "MPa" and saved["strain_gauge"] == 2
@@ -1007,3 +1008,107 @@ def test_model_box_keeps_cf_in_the_chosen_models_range(app_with_strain):
         assert v.model_choice() == "auto" and not v.fit_frame.winfo_manager()
     finally:
         v.on_close()
+
+
+def test_each_sensor_is_fitted_on_its_own(app_with_strain, app_from_file, tmp_path):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    add_stress_record(app_with_strain, event)
+
+    def show(v, sensor):
+        v.gauge_combobox.set(sensor)
+        v.update_plot()
+
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert v.gauge_combobox.get() == "shear_1"
+        v.set_lines([-1.2e-3, 0.1e-3, 0.8e-3]), v.Gc.set(2.0), v.Xc.set(3e-3), v.Cf.set(900.0)
+        show(v, "rosette_1")                         # a fresh sensor starts from the one shown, every component ticked
+        assert v.strain_gauge.get() == 2 and v.Gc.get() == 2.0 and v.fit_components() == ["xy", "xx", "yy"]
+        assert positions(v) == pytest.approx([-1.2e-3, 0.1e-3, 0.8e-3])
+        v.set_lines([-0.5e-3, 0.4e-3, 1.5e-3]), v.Gc.set(7.0), v.Xc.set(5e-3), v.Cf.set(1100.0)
+        v.fit_vars["xx"].set(False), v.fit_vars["yy"].set(False)
+        assert v.fit_components() == ["xy"]
+        show(v, "shear_1")                           # each sensor comes back as it was left
+        assert (v.Gc.get(), v.Xc.get(), v.Cf.get()) == (2.0, 3e-3, 900.0)
+        assert positions(v) == pytest.approx([-1.2e-3, 0.1e-3, 0.8e-3]) and v.strain_gauge.get() == 1
+        show(v, "rosette_1")
+        assert (v.Gc.get(), v.Xc.get(), v.Cf.get()) == (7.0, 5e-3, 1100.0)
+        assert positions(v) == pytest.approx([-0.5e-3, 0.4e-3, 1.5e-3]) and v.fit_components() == ["xy"]
+        v.save_parameters()                          # Save writes every sensor; the top level is the one shown
+        saved = event["czm_parms"]
+        assert saved["sensor"] == "rosette_1" and saved["Gc"] == 7.0 and set(saved["sensors"]) == {"shear_1", "rosette_1"}
+        assert saved["sensors"]["shear_1"]["Gc"] == 2.0 and saved["sensors"]["shear_1"]["x_tip"] == pytest.approx(0.1e-3)
+        assert saved["sensors"]["rosette_1"]["fit_components"] == ["xy"]
+    finally:
+        v.on_close()
+    path = tmp_path / "sensors.h5"                    # and read back from a file
+    app_with_strain.data_manager.save_file(path)
+    app2 = app_from_file(path)
+    v = CZMFitterView(app2, 0, 2)
+    try:
+        assert v.gauge_combobox.get() == "rosette_1" and v.Gc.get() == 7.0 and v.fit_components() == ["xy"]
+        show(v, "shear_1")
+        assert v.Gc.get() == 2.0 and v.Cf.get() == 900.0 and positions(v) == pytest.approx([-1.2e-3, 0.1e-3, 0.8e-3])
+    finally:
+        v.on_close()
+    # a file saved before sensors were fitted apart: its one dict belongs to the sensor it names
+    del event["czm_parms"]["sensors"]
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert v.gauge_combobox.get() == "rosette_1" and v.Gc.get() == 7.0
+        show(v, "shear_1")
+        assert v.Gc.get() == 7.0                     # nothing saved for it: starts from the sensor shown
+    finally:
+        v.on_close()
+
+
+def test_auto_takes_the_local_speed_from_the_saved_arrivals(app_with_strain):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    moving_front_record(app_with_strain, event, speed=200.0, saved_speed=-350.0)
+    t0 = float(event["event_time"])
+    # arrivals at 100, 200 and 300 mm: 0.5 ms apart, then 0.25 ms (200 m/s, then 400 m/s)
+    event["waveform"]["elsys"]["arrivals"] = {"version": 1, "rupture_speed": -350.0,
+                                              "arrival_time": [t0 - 5e-4, t0, t0 + 2.5e-4],
+                                              "locations": [100.0, 200.0, 300.0], "enabled_channels": [1, 1, 1]}
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        expect = {"shear_1": (200.0, "shear_1 and shear_2"),            # an end: it and its one neighbour
+                  "shear_2": (200e-3 / 7.5e-4, "shear_1 and shear_3"),  # the middle: its two neighbours
+                  "shear_3": (400.0, "shear_2 and shear_3")}
+        for sensor, (speed, pair) in expect.items():
+            v.gauge_combobox.set(sensor)
+            v.update_plot()
+            local = v.local_rupture_speed()
+            assert local[0] == pytest.approx(speed) and local[1] == f"the arrivals at {pair}"
+            assert v.estimate_rupture_speed() == pytest.approx(speed)    # before the line Pick Arrivals fitted
+        v.auto_fit()
+        assert v.Cf.get() == pytest.approx(400.0) and "the arrivals at shear_2 and shear_3 give 400 m/s" in v.auto_note
+        v.save_parameters()
+        assert event["czm_parms"]["Cf_source"] == "the arrivals at shear_2 and shear_3"
+        # without arrival times at the sensors: the line Pick Arrivals fitted, as before
+        del event["waveform"]["elsys"]["arrivals"]["arrival_time"]
+        assert v.local_rupture_speed() is None and v.estimate_rupture_speed() == pytest.approx(350.0)
+        assert v.cf_source == "Pick Arrivals' line"
+    finally:
+        v.on_close()
+
+
+def test_a_fit_to_the_filtered_trace_reopens_filtered(app_with_strain):
+    event = app_with_strain.data_manager.get_data("runs/[0]/events/[2]")
+    add_stress_record(app_with_strain, event)
+    v = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert not v.filtering
+        v.save_parameters()
+        assert "filter_window" not in event["czm_parms"]            # unfiltered: nothing said
+        v.filter_window.set(31)
+        v.toggle_filter()
+        v.save_parameters()
+        assert event["czm_parms"]["filter_window"] == 31
+    finally:
+        v.on_close()
+    again = CZMFitterView(app_with_strain, 0, 2)
+    try:
+        assert again.filtering and again.filter_window.get() == 31 and again.filter_button["text"] == "Filter On"
+    finally:
+        again.on_close()

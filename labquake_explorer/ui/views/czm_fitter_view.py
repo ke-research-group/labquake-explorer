@@ -8,6 +8,18 @@ Eyy (x_min), the rupture tip (x_tip) and the zeroing point / fit end for Exy
 (x_max).  ``Fit`` adjusts Gc and Xc by L-BFGS-B over the tip..max window.
 Results are saved under ``event['czm_parms']`` as a dict.
 
+With the Filter on, the parameters are fitted to the Savitzky-Golay filtered
+trace and saved with ``filter_window``; reopening them turns the Filter on
+again at that window.
+
+Each sensor of a stress record is fitted on its own: the rupture reaches
+every gauge at a different time, so its lines, parameters and ticked
+components are its own.  Switching the gauge box keeps the sensor left
+behind and shows the next one as it was last left (a sensor not fitted yet
+starts from the one shown, at its own distance from the fault, with every
+component ticked).  ``Save`` writes them all: ``czm_parms`` holds the sensor
+shown, as before, and ``czm_parms['sensors'][<sensor>]`` every sensor.
+
 A record in volts is turned into strain and compared with the model's
 strains, as it always was.  A record already in a stress unit (``unit`` of
 ``Pa``, ``kPa``, ``MPa`` or ``GPa``: a recorder read through a conversion)
@@ -33,8 +45,10 @@ the background window.  The model's sigma_xy is zero at the residual level
 behind the front, which the record does not give, so it is shifted to match
 the measured trace best over the fit window.  The line under the parameters
 gives the misfit over the fit window.  ``Auto`` gives a starting point: it
-takes ``Cf`` from the saved arrivals or from the fronts at the record's
-sensors (kept below the Rayleigh speed), places the lines on the selected
+takes ``Cf`` from the saved arrivals, as the local speed where the
+sensor sits (its two neighbours' distance over the difference of their
+arrivals; ``Cf_source`` says which), else from the line Pick Arrivals fitted
+or from the fronts at the record's sensors (kept to the chosen model's range), places the lines on the selected
 sensor's front, derives Xc and Gc from the duration and size of the drop,
 and runs the fit; on a sensor without a clear front it changes nothing.
 The front is the largest drop of sigma_xy over 50 us.
@@ -175,6 +189,9 @@ class CZMFitterView(EventView):
         self.stress_scale = None        # Pa per unit of the record when it is stored in stress, else None (volts)
         self.medium_source = "default"  # 'default' (the class constants) or 'experiment' (analysis['medium'])
         self._opened = False            # True once the first event is shown: later events keep the channel in use
+        self.sensor_states = {}         # stress records: {sensor: its parameters and lines}, of every sensor but the one shown
+        self.cf_source = ""             # where Auto took Cf from (saved as Cf_source)
+        self.shown_sensor = ""          # the sensor whose state the window holds
         self.x_lim_min, self.x_lim_max = -0.1, 0.1
         self.line_positions = []
         self.vlines = []
@@ -225,16 +242,16 @@ class CZMFitterView(EventView):
         self.channel_var = tk.StringVar(master=self)       # the selected channel's name, when the record names it
         ttk.Label(control_frame, textvariable=self.channel_var).grid(row=0, column=6, padx=5, sticky="w")
 
-        # which components of the selected sensor Fit uses (stress records only; hidden otherwise)
+        # which components of the selected sensor Fit uses (stress records only; hidden otherwise): a row of its own
         self.fit_frame = ttk.Frame(control_frame)
-        self.fit_frame.grid(row=0, column=7, padx=10, sticky="w")
-        ttk.Label(self.fit_frame, text="Fit:").pack(side=tk.LEFT, padx=2)
+        self.fit_frame.grid(row=1, column=0, columnspan=8, padx=5, pady=(4, 0), sticky="w")
+        ttk.Label(self.fit_frame, text="Fit components:").pack(side=tk.LEFT, padx=2)
         self.fit_vars, self.fit_boxes = {}, {}
         for component in COMPONENTS:
             self.fit_vars[component] = tk.BooleanVar(master=self, value=True)
-            self.fit_boxes[component] = ttk.Checkbutton(self.fit_frame, text=component,
-                                                        variable=self.fit_vars[component])
-            self.fit_boxes[component].pack(side=tk.LEFT)
+            self.fit_boxes[component] = ttk.Checkbutton(self.fit_frame, text=f"sigma_{component}",
+                                                        variable=self.fit_vars[component], command=self.update_plot)
+            self.fit_boxes[component].pack(side=tk.LEFT, padx=(4, 0))
         ttk.Label(self.fit_frame, text="Model zero:").pack(side=tk.LEFT, padx=(12, 2))
         self.reference_var = tk.StringVar(master=self, value=REFERENCES[0])   # see REFERENCES
         self.reference_box = ttk.Combobox(self.fit_frame, textvariable=self.reference_var, values=list(REFERENCES),
@@ -390,6 +407,7 @@ class CZMFitterView(EventView):
             self.auto_button.pack_forget()
         self.x_base = None
         self.auto_note = ""
+        self.cf_source = ""
         self.hint_var.set(STRESS_HINT if self.stress_mode else "")
         self.result_var.set("")
         if self.stress_mode and not self._opened:            # the experiment's default; later events keep the choice
@@ -413,41 +431,97 @@ class CZMFitterView(EventView):
             self.x_lim_min, self.x_lim_max = params[6], params[7]
             self.strain_gauge.set(default_gauge)
         elif isinstance(params, dict):
-            self._set_parameters(params['Cf'], params['y'], params['Xc'], params['Gc'])
-            self.line_positions = [params['x_min'], params['x_tip'], params['x_max']]
-            self.x_lim_min, self.x_lim_max = params['x_lim_min'], params['x_lim_max']
+            self.apply_state(params)
             gauge = params.get('strain_gauge')
-            if isinstance(gauge, (int, np.integer)) and 0 <= gauge < self.num_gauges:
-                self.strain_gauge.set(int(gauge))
-            else:
+            if not (isinstance(gauge, (int, np.integer)) and 0 <= gauge < self.num_gauges):
                 self.strain_gauge.set(default_gauge)
-            chosen = params.get('fit_components')
-            if chosen is not None:
-                chosen = {c.decode() if isinstance(c, bytes) else str(c) for c in np.atleast_1d(chosen)}
-            for component, var in self.fit_vars.items():
-                var.set(chosen is None or component in chosen)
-            try:
-                self.x_base = float(params['x_base']) if self.stress_mode and 'x_base' in params else None
-            except (TypeError, ValueError):
-                self.x_base = None
-            saved = params.get('reference')
-            saved = saved.decode() if isinstance(saved, bytes) else saved
-            if self.stress_mode and saved in REFERENCES:
-                self.reference_var.set(saved)
-            saved = params.get('model_choice')
-            saved = saved.decode() if isinstance(saved, bytes) else saved
-            if self.stress_mode and saved in MODELS:
-                self.model_var.set(saved)
         else:
             self._set_default_parameters()
             self.line_positions = []
             if not 0 <= self.strain_gauge.get() < self.num_gauges or (self.stress_mode and not self._opened):
                 self.strain_gauge.set(default_gauge)     # a stress record opens on its first sigma_xy channel
+        self.sensor_states = self.saved_sensor_states(params)
         self.show_gauge()
+        self.shown_sensor = self.selected_sensor()
+        self.sensor_states.pop(self.shown_sensor, None)
         self._opened = True
 
         self.axs[0].set_xlim(self.x_lim_min, self.x_lim_max)
         self.update_plot()
+
+    def apply_state(self, params) -> None:
+        """Show a saved parameter dict: parameters, lines, view, channel, ticked
+        components, background start, model zero and model choice."""
+        self._set_parameters(params['Cf'], params['y'], params['Xc'], params['Gc'])
+        self.line_positions = [float(params['x_min']), float(params['x_tip']), float(params['x_max'])]
+        self.x_lim_min, self.x_lim_max = float(params['x_lim_min']), float(params['x_lim_max'])
+        gauge = params.get('strain_gauge')
+        if isinstance(gauge, (int, np.integer)) and 0 <= gauge < self.num_gauges:
+            self.strain_gauge.set(int(gauge))
+        chosen = params.get('fit_components')
+        if chosen is not None:
+            chosen = {c.decode() if isinstance(c, bytes) else str(c) for c in np.atleast_1d(chosen)}
+        for component, var in self.fit_vars.items():
+            var.set(chosen is None or component in chosen)
+        try:
+            self.x_base = float(params['x_base']) if self.stress_mode and 'x_base' in params else None
+        except (TypeError, ValueError):
+            self.x_base = None
+        saved = params.get('reference')
+        saved = saved.decode() if isinstance(saved, bytes) else saved
+        if self.stress_mode and saved in REFERENCES:
+            self.reference_var.set(saved)
+        saved = params.get('model_choice')
+        saved = saved.decode() if isinstance(saved, bytes) else saved
+        if self.stress_mode and saved in MODELS:
+            self.model_var.set(saved)
+        source = params.get('Cf_source', "")
+        self.cf_source = source.decode() if isinstance(source, bytes) else str(source)
+        if params.get('filter_window') is not None:          # fitted to the filtered trace: show it so again
+            self.filter_window.set(int(params['filter_window']))
+            self.set_filtering(True)
+
+    def saved_sensor_states(self, params) -> dict:
+        """``{sensor: parameter dict}`` of every sensor the saved parameters
+        hold (``sensors``; a file saved before sensors were fitted apart holds
+        the one it names)."""
+        if not self.stress_mode or not isinstance(params, dict):
+            return {}
+        known = self.sensors()
+        states = params.get('sensors')
+        if isinstance(states, dict):
+            return {str(name): dict(state) for name, state in states.items()
+                    if str(name) in known and isinstance(state, dict) and 'Cf' in state}
+        sensor = params.get('sensor')
+        sensor = sensor.decode() if isinstance(sensor, bytes) else sensor
+        return {str(sensor): {k: v for k, v in params.items() if k != 'sensors'}} if sensor in known else {}
+
+    def switch_sensor(self) -> None:
+        """When the gauge box names another sensor than the one shown: keep the
+        state of the one left behind and show the other's (see the module
+        notes); nothing otherwise."""
+        sensor = self.selected_sensor()
+        if not sensor or sensor == self.shown_sensor:
+            return
+        left = self.shown_sensor
+        if left:
+            state = self.collect_results()                 # strain_gauge still names the sensor left behind
+            state['sensor'] = left
+            self.sensor_states[left] = state
+        self.shown_sensor = sensor
+        state = self.sensor_states.pop(sensor, None)
+        if state is not None:
+            self.apply_state(state)
+        else:                                              # a fresh sensor: from the one shown, at its own distance
+            distance = self.gauge_distance(self.sensors()[sensor])
+            if distance is not None:
+                self.y.set(distance)
+            for var in self.fit_vars.values():
+                var.set(True)
+            self.cf_source = ""
+        self.set_lines(self.line_positions)
+        self.axs[0].set_xlim(self.x_lim_min, self.x_lim_max)
+        self.auto_note = ""
 
     # ------------------------------------------------------- record and medium
     @staticmethod
@@ -724,12 +798,16 @@ class CZMFitterView(EventView):
 
     # --------------------------------------------------------------- filter
     def toggle_filter(self):
-        self.filtering = not self.filtering
+        self.set_filtering(not self.filtering)
+        self.update_plot()
+
+    def set_filtering(self, on: bool) -> None:
+        """Filter the traces (Savitzky-Golay over the Filter Window) or not; the button says which."""
+        self.filtering = bool(on)
         if self.filtering:
             self.filter_button.config(text="Filter On", relief="sunken")
         else:
             self.filter_button.config(text="Filter Off", relief="raised")
-        self.update_plot()
 
     def validate_filter_window(self, value):
         """Validate that the filter window value is an odd integer."""
@@ -792,6 +870,7 @@ class CZMFitterView(EventView):
 
     # ----------------------------------------------------------------- plot
     def update_plot(self, event=None):
+        self.switch_sensor()
         self.keep_to_model()
         line_positions = self.current_line_positions()
 
@@ -1251,20 +1330,57 @@ class CZMFitterView(EventView):
                 k += 0.5 * (below - above) / (below - 2 * peak + above)
         return (k - reach + shift) / fs
 
+    def local_rupture_speed(self) -> tuple | None:
+        """``(speed m/s, its source)``: the rupture speed where the selected
+        sensor sits, from the arrival times Pick Arrivals saved for the
+        sensors' sigma_xy channels: the two neighbours' distance over the
+        difference of their arrivals (a sensor at either end of the line: it
+        and its one neighbour).  None without saved arrivals at the sensor and
+        a neighbour, or with the two arriving together."""
+        if not self.stress_mode:
+            return None
+        arrivals = read_arrivals(self.strain_block(self.event), self.event)
+        if "arrival_time" not in arrivals or "locations" not in arrivals:
+            return None
+        times = np.asarray(arrivals["arrival_time"], dtype=float).ravel()
+        places = np.asarray(arrivals["locations"], dtype=float).ravel()
+        enabled = np.asarray(arrivals.get("enabled_channels", np.ones(times.size)), dtype=bool).ravel()
+        points = {name: (places[ch], times[ch]) for name, ch in self.sensors().items()
+                  if ch < min(times.size, places.size, enabled.size) and enabled[ch]
+                  and np.isfinite(times[ch]) and np.isfinite(places[ch]) and self.channel_valid(ch)}
+        sensor = self.selected_sensor()
+        if sensor not in points:
+            return None
+        order = sorted(points, key=lambda name: points[name][0])
+        i = order.index(sensor)
+        first, last = order[max(i - 1, 0)], order[min(i + 1, len(order) - 1)]
+        (xa, ta), (xb, tb) = points[first], points[last]
+        if first == last or xa == xb or tb == ta:
+            return None
+        return abs((xb - xa) * 1e-3 / (tb - ta)), f"the arrivals at {first} and {last}"   # locations in mm
+
     def estimate_rupture_speed(self) -> float | None:
-        """Rupture speed (m/s, positive) for ``Auto``: the one Pick Arrivals
-        saved with the record; else the median, over pairs of sensors of the
+        """Rupture speed (m/s, positive) for ``Auto``: the local one at the
+        selected sensor (:meth:`local_rupture_speed`); else the one Pick
+        Arrivals saved with the record; else the median, over pairs of sensors of the
         same kind (``shear_1`` and ``shear_3``, not a shear gauge and a
         rosette, whose traces differ) whose sigma_xy is valid and shows a clear
         front, of their distance over their :meth:`front_delay` (looked for
         around the difference of their :meth:`arrival` times); else the
         median slope between the :meth:`arrival` times of all the sensors and
         their positions.  None when fewer than two sensor positions are left."""
+        local = self.local_rupture_speed()
+        if local is not None:
+            self.cf_source = local[1]
+            return float(local[0])
         block = self.strain_block(self.event)
         try:
-            return float(abs(read_arrivals(block, self.event)["rupture_speed"]))
+            speed = float(abs(read_arrivals(block, self.event)["rupture_speed"]))
+            self.cf_source = "Pick Arrivals' line"
+            return speed
         except (KeyError, TypeError, ValueError):
             pass
+        self.cf_source = "the fronts"
         positions = block.get("positions") if isinstance(block, dict) else None
         sensors = self.sensors()
         if not isinstance(positions, dict) or len(sensors) < 2:
@@ -1473,7 +1589,7 @@ class CZMFitterView(EventView):
         if not speed:
             self.auto_note = "Auto: no rupture speed to take" + (f"; {why}" if why else "; Cf left as it was")
         else:
-            self.auto_note = f"Auto: the fronts give {speed:.0f} m/s" + (f"; {why}" if why else "")
+            self.auto_note = f"Auto: {self.cf_source} give {speed:.0f} m/s" + (f"; {why}" if why else "")
         self.Cf.set(float(Cf))
         if rise is not None:
             return self.auto_fit_above_background(rise, Cf)
@@ -1515,6 +1631,8 @@ class CZMFitterView(EventView):
         results = self.fit_parameters_dict(x0, x1, x2)
         if self.stress_mode or self.medium_source == "experiment":
             results.update(self.fit_context())
+        if self.filtering:                                 # the trace was fitted filtered: reopening filters it again
+            results["filter_window"] = int(self._filter_window_length())
         return results
 
     def fit_context(self) -> dict:
@@ -1539,6 +1657,8 @@ class CZMFitterView(EventView):
             context["model_choice"] = self.model_choice()
         if self.stress_mode and self.fit_components():
             context["fit_components"] = self.fit_components()
+        if self.cf_source:
+            context["Cf_source"] = self.cf_source
         regime = rupture_regime(self.Cf.get(), self.C_s, self.C_d)
         if regime:
             context["model"] = regime
@@ -1562,9 +1682,14 @@ class CZMFitterView(EventView):
         }
 
     def save_parameters(self):
-        """Save the current parameters to the event data."""
+        """Save the current parameters to the event data, with those of every
+        other sensor of a stress record kept in this window (``sensors``)."""
         if len(self.vlines) < 3:
             return
         results = self.collect_results()
+        if self.shown_sensor:
+            states = {name: dict(state) for name, state in self.sensor_states.items()}
+            states[self.shown_sensor] = dict(results)
+            results['sensors'] = {name: states[name] for name in self.sensors() if name in states}
         self.save_results(results)
         print(f"Saved parameters for event {self.event_idx}: {results}")
